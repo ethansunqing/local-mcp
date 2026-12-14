@@ -91,6 +91,28 @@ const execFileAsync = promisify(execFile);
 const CLOUDFLARE_TUNNEL_PROTOCOL = "auto";
 const CLOUDFLARE_AUTO_PROBE_TIMEOUT_MS = 7000;
 const CLOUDFLARE_PROTOCOL_PREF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PARALLEL_TUNNEL_PROVIDER_IDS = Object.freeze([
+  "cloudflare_auth",
+  "frp_custom",
+  "tailscale_funnel",
+]);
+const MAX_EXTRA_TUNNEL_PROVIDERS = 2;
+
+function normalizeExtraTunnelProviders(raw, primaryProvider = "") {
+  const primary = String(primaryProvider || "").trim();
+  const allowed = new Set(PARALLEL_TUNNEL_PROVIDER_IDS);
+  const list = Array.isArray(raw) ? raw : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item || "").trim();
+    if (!allowed.has(id)) continue;
+    if (id === primary) continue;
+    if (out.includes(id)) continue;
+    out.push(id);
+    if (out.length >= MAX_EXTRA_TUNNEL_PROVIDERS) break;
+  }
+  return out;
+}
 
 const UPDATE_SOURCES = [
   "https://api.github.com/repos/ssesweb/local-mcp/releases/latest",
@@ -723,6 +745,10 @@ class RuntimeManager extends EventEmitter {
     this._quotaService = null;
     this.tunnelChild = null;
     this.trackedTunnelChildren = new Set();
+    this.tunnelSlots = new Map();
+    this.activeTunnelLeases = new Map();
+    this._pendingTunnelProvider = null;
+    this._extraTunnelSyncToken = 0;
     this.cfAuthChild = null;
     this.cfAuthLoginUrl = "";
     this.tailscaleState = {
@@ -3273,6 +3299,7 @@ class RuntimeManager extends EventEmitter {
       defaultShell: normalizeDefaultShell(seed.DEFAULT_SHELL || "auto"),
       liteUiMode: "auto",
       tunnelProvider: "auto",
+      extraTunnelProviders: [],
       preferredLocalPort: null,
       deviceName: String(seed.MCP_SERVER_NAME || "").trim(),
       cfAuthHostname: seedCfHost,
@@ -3573,6 +3600,9 @@ class RuntimeManager extends EventEmitter {
       ["stopped", "idle", "error"].includes(this.phase)
     ) {
       next.connectionMode = diskObj.connectionMode;
+    }
+    if (has("extraTunnelProviders")) {
+      next.extraTunnelProviders = normalizeExtraTunnelProviders(diskObj.extraTunnelProviders);
     }
     for (const key of [
       "tunnelProvider",
@@ -3903,6 +3933,17 @@ class RuntimeManager extends EventEmitter {
     if (rest.tailscaleLastFqdn !== undefined) {
       rest.tailscaleLastFqdn = String(rest.tailscaleLastFqdn || "").trim();
     }
+    let extraTunnelProvidersChanged = false;
+    if (rest.extraTunnelProviders !== undefined) {
+      const normalizedExtras = normalizeExtraTunnelProviders(
+        rest.extraTunnelProviders,
+        this.activeProvider || rest.tunnelProvider || this.settings.tunnelProvider || ""
+      );
+      extraTunnelProvidersChanged =
+        JSON.stringify(normalizedExtras) !==
+        JSON.stringify(normalizeExtraTunnelProviders(this.settings.extraTunnelProviders));
+      rest.extraTunnelProviders = normalizedExtras;
+    }
 
     const prevPolicy = normalizeUpdatePolicy(this.settings.updatePolicy, this.settings.autoUpdate);
     const prevAutoUpdate = this.settings.autoUpdate !== false;
@@ -3951,6 +3992,16 @@ class RuntimeManager extends EventEmitter {
 
     if (languageChanged) {
       void this.discoverLocalTools({ autoSync: true }).catch(() => {});
+    }
+
+    if (
+      extraTunnelProvidersChanged &&
+      this.phase === "connected" &&
+      !this.isSessionLocalMode() &&
+      this.sessionPort &&
+      this.sessionSecret
+    ) {
+      void this.ensureExtraTunnels(this.generation, this.sessionPort, this.sessionSecret);
     }
 
     return this.settings;
@@ -4327,6 +4378,7 @@ class RuntimeManager extends EventEmitter {
       sessionPort: this.sessionPort,
       publicOrigin: this.publicOrigin,
       activeProvider: this.activeProvider || "",
+      tunnels: this.getTunnelsSnapshot(),
       connectorUrl: this.getConnectorUrl({ masked: false }),
       connectorUrlMasked: this.getConnectorUrl({ masked: true }),
       webUiUrl: this.getWebUiUrl({ masked: false }),
@@ -4379,6 +4431,10 @@ class RuntimeManager extends EventEmitter {
         defaultShell: normalizeDefaultShell(this.settings.defaultShell),
         liteUiMode: normalizeLiteUiMode(this.settings.liteUiMode),
         tunnelProvider: this.settings.tunnelProvider || "auto",
+        extraTunnelProviders: normalizeExtraTunnelProviders(
+          this.settings.extraTunnelProviders,
+          this.activeProvider || this.settings.tunnelProvider || ""
+        ),
         preferredLocalPort: normalizePreferredLocalPort(this.settings.preferredLocalPort),
         deviceName: this.settings.deviceName || "",
         defaultDeviceName: this.getDefaultDeviceName(),
@@ -4736,6 +4792,16 @@ class RuntimeManager extends EventEmitter {
       }
       this.ensureBackendSse(port, secret);
       if (!this.isSessionLocalMode()) {
+        if (this.activeProvider) {
+          this._setTunnelSlot(this.activeProvider, {
+            status: "connected",
+            origin,
+            connectedAt: this.connectedAt,
+            errorMessage: "",
+            child: this.tunnelChild,
+          });
+        }
+        await this.ensureExtraTunnels(gen, port, secret);
         this.startTunnelWatchdog(gen);
       }
       this.writeAppLog("info", `Session ready on ${origin} (${this.activeProvider})`);
@@ -4779,6 +4845,7 @@ class RuntimeManager extends EventEmitter {
     this.connectedAt = null;
     this.publicOrigin = "";
     this.activeProvider = "";
+    this.tunnelSlots?.clear();
     this.tunnelConflictNotice = null;
     this.sessionForcedLocal = false;
     this.sessionPort = null;
@@ -4792,15 +4859,37 @@ class RuntimeManager extends EventEmitter {
     return this.getSnapshot();
   }
 
-  _registerTunnelChild(child) {
+  _registerTunnelChild(child, provider = null) {
     if (!child) return child;
     if (!this.trackedTunnelChildren) {
       this.trackedTunnelChildren = new Set();
     }
+    const resolvedProvider = String(provider || this._pendingTunnelProvider || "").trim();
+    if (resolvedProvider) child._tunnelProvider = resolvedProvider;
     this.trackedTunnelChildren.add(child);
-    this.tunnelChild = child;
+    const isPrimary =
+      !resolvedProvider ||
+      !this.activeProvider ||
+      resolvedProvider === this.activeProvider ||
+      !this.tunnelChild;
+    if (isPrimary) {
+      this.tunnelChild = child;
+    }
     child.once("exit", () => {
       this.trackedTunnelChildren?.delete(child);
+      const slotProvider = String(child?._tunnelProvider || "").trim();
+      if (slotProvider && this.tunnelSlots?.has(slotProvider)) {
+        const prev = this.tunnelSlots.get(slotProvider) || {};
+        if (prev.child === child || !prev.child) {
+          this.tunnelSlots.set(slotProvider, {
+            ...prev,
+            provider: slotProvider,
+            child: null,
+            status: prev.status === "connecting" ? "error" : "stopped",
+            errorMessage: prev.status === "connected" ? "tunnel exited" : prev.errorMessage || "",
+          });
+        }
+      }
     });
     return child;
   }
@@ -5703,7 +5792,31 @@ class RuntimeManager extends EventEmitter {
     return { found: true, ...parsed, sourceName: path.basename(filePath) };
   }
 
+  releaseTunnelLease(provider) {
+    const key = String(provider || "").trim();
+    if (!this.activeTunnelLeases) this.activeTunnelLeases = new Map();
+    if (key) {
+      const lease = this.activeTunnelLeases.get(key);
+      if (lease) {
+        try {
+          lease.release();
+        } catch {}
+        this.activeTunnelLeases.delete(key);
+        if (this.activeTunnelLease === lease) this.activeTunnelLease = null;
+      }
+      return;
+    }
+    this.releaseActiveTunnelLease();
+  }
+
   releaseActiveTunnelLease() {
+    if (!this.activeTunnelLeases) this.activeTunnelLeases = new Map();
+    for (const lease of this.activeTunnelLeases.values()) {
+      try {
+        lease.release();
+      } catch {}
+    }
+    this.activeTunnelLeases.clear();
     if (this.activeTunnelLease) {
       try {
         this.activeTunnelLease.release();
@@ -5713,7 +5826,9 @@ class RuntimeManager extends EventEmitter {
   }
 
   acquireFixedTunnelLease(provider, params = {}, port = 0) {
-    this.releaseActiveTunnelLease();
+    const key = String(provider || "").trim();
+    if (key) this.releaseTunnelLease(key);
+    else this.releaseActiveTunnelLease();
     const meta = buildFixedTunnelResourceKeys({ provider, ...params });
     if (!meta.keys.length) return null;
     const res = acquireTunnelLease({
@@ -5733,6 +5848,8 @@ class RuntimeManager extends EventEmitter {
     if (!res.ok) {
       throw res.error;
     }
+    if (!this.activeTunnelLeases) this.activeTunnelLeases = new Map();
+    if (key) this.activeTunnelLeases.set(key, res.lease);
     this.activeTunnelLease = res.lease;
     return res.lease;
   }
@@ -5761,16 +5878,203 @@ class RuntimeManager extends EventEmitter {
     };
   }
 
-  async killTunnelOnly() {
-    const targets = Array.from(
+  async killTunnelOnly(options = {}) {
+    const except = new Set(
+      (Array.isArray(options.exceptProviders) ? options.exceptProviders : [])
+        .map((id) => String(id || "").trim())
+        .filter(Boolean)
+    );
+    const only = Array.isArray(options.onlyProviders)
+      ? new Set(options.onlyProviders.map((id) => String(id || "").trim()).filter(Boolean))
+      : null;
+    const allChildren = Array.from(
       new Set([...(this.trackedTunnelChildren || []), this.tunnelChild].filter(Boolean))
     );
-    this.tunnelChild = null;
-    this.trackedTunnelChildren?.clear();
+    const targets = allChildren.filter((child) => {
+      const provider = String(child?._tunnelProvider || "").trim();
+      if (except.size > 0) {
+        if (provider && except.has(provider)) return false;
+        // Untagged primary child is preserved when activeProvider is excepted.
+        if (!provider && this.activeProvider && except.has(this.activeProvider)) return false;
+      }
+      if (only) {
+        if (!provider) {
+          // Untagged children belong to the primary/active tunnel slot.
+          return (
+            only.has("*") ||
+            only.has(this.activeProvider) ||
+            (this.tunnelChild === child && only.size > 0)
+          );
+        }
+        return only.has(provider);
+      }
+      return true;
+    });
+    const kept = allChildren.filter((child) => !targets.includes(child));
+    if (!only && except.size === 0) {
+      this.tunnelChild = null;
+      this.trackedTunnelChildren?.clear();
+      this.tunnelSlots?.clear();
+      if (targets.length > 0) {
+        await Promise.all(targets.map((child) => this._terminateChildInstance(child)));
+      }
+      this.releaseActiveTunnelLease();
+      return;
+    }
     if (targets.length > 0) {
       await Promise.all(targets.map((child) => this._terminateChildInstance(child)));
     }
-    this.releaseActiveTunnelLease();
+    for (const child of targets) {
+      const provider = String(child?._tunnelProvider || "").trim();
+      if (provider) {
+        this.tunnelSlots?.delete(provider);
+        this.releaseTunnelLease(provider);
+      }
+    }
+    if (this.tunnelChild && targets.includes(this.tunnelChild)) {
+      this.tunnelChild = kept.find((c) => {
+        const p = String(c?._tunnelProvider || "").trim();
+        return !p || p === this.activeProvider;
+      }) || kept[0] || null;
+    }
+    if (this.trackedTunnelChildren) {
+      for (const child of targets) this.trackedTunnelChildren.delete(child);
+    }
+  }
+
+  async killTunnelByProvider(provider) {
+    const key = String(provider || "").trim();
+    if (!key) return;
+    await this.killTunnelOnly({ onlyProviders: [key] });
+    this.tunnelSlots?.delete(key);
+    this.releaseTunnelLease(key);
+  }
+
+
+  getTunnelsSnapshot() {
+    const list = [];
+    const seen = new Set();
+    if (this.phase === "connected" && this.activeProvider && !this.isSessionLocalMode()) {
+      list.push({
+        provider: this.activeProvider,
+        role: "primary",
+        status: "connected",
+        origin: this.publicOrigin || "",
+        connectedAt: this.connectedAt || null,
+        errorMessage: "",
+      });
+      seen.add(this.activeProvider);
+    }
+    for (const [provider, slot] of this.tunnelSlots || []) {
+      if (seen.has(provider)) continue;
+      list.push({
+        provider,
+        role: provider === this.activeProvider ? "primary" : "extra",
+        status: slot?.status || "stopped",
+        origin: slot?.origin || "",
+        connectedAt: slot?.connectedAt || null,
+        errorMessage: slot?.errorMessage || "",
+      });
+      seen.add(provider);
+    }
+    return list;
+  }
+
+  _setTunnelSlot(provider, patch = {}) {
+    const key = String(provider || "").trim();
+    if (!key) return null;
+    if (!this.tunnelSlots) this.tunnelSlots = new Map();
+    const prev = this.tunnelSlots.get(key) || { provider: key, status: "stopped" };
+    const next = { ...prev, ...patch, provider: key };
+    this.tunnelSlots.set(key, next);
+    return next;
+  }
+
+  async startExtraTunnel(provider, gen, port, secret) {
+    const key = String(provider || "").trim();
+    if (!key || !port || !secret) return false;
+    if (this.generation !== gen) return false;
+    this._setTunnelSlot(key, {
+      status: "connecting",
+      origin: "",
+      connectedAt: null,
+      errorMessage: "",
+      child: null,
+    });
+    this.phaseDetail = `正在挂载附加隧道 · ${this.getProviderLabel(key)}`;
+    this.emitState();
+    try {
+      const origin = await this.spawnTunnelByProvider(key, gen, port, { preserveOthers: true });
+      if (this.generation !== gen) {
+        await this.killTunnelByProvider(key);
+        return false;
+      }
+      if (!origin) throw new Error("附加隧道未返回公网地址");
+      await this.verifyPublicEndpoint(gen, `${origin}/mcp`, secret);
+      if (this.generation !== gen) {
+        await this.killTunnelByProvider(key);
+        return false;
+      }
+      const child =
+        [...(this.trackedTunnelChildren || [])].find((c) => c?._tunnelProvider === key) || null;
+      this._setTunnelSlot(key, {
+        status: "connected",
+        origin,
+        connectedAt: new Date().toISOString(),
+        errorMessage: "",
+        child,
+      });
+      this.writeAppLog("info", `Extra tunnel ready on ${origin} (${key})`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.killTunnelByProvider(key).catch(() => {});
+      this._setTunnelSlot(key, {
+        status: "error",
+        origin: "",
+        connectedAt: null,
+        errorMessage: msg,
+        child: null,
+      });
+      this.writeAppLog("warn", `Extra tunnel ${key} failed: ${msg}`);
+      return false;
+    }
+  }
+
+  async ensureExtraTunnels(gen = this.generation, port = this.sessionPort, secret = this.sessionSecret) {
+    if (this.disposed || this.generation !== gen) return;
+    if (this.isSessionLocalMode() || this.settings.connectionMode === "local") return;
+    if (!port || !secret) return;
+    const token = (this._extraTunnelSyncToken || 0) + 1;
+    this._extraTunnelSyncToken = token;
+    const wanted = normalizeExtraTunnelProviders(
+      this.settings.extraTunnelProviders,
+      this.activeProvider || ""
+    );
+    for (const [provider] of [...(this.tunnelSlots || [])]) {
+      if (provider === this.activeProvider) continue;
+      if (!wanted.includes(provider)) {
+        await this.killTunnelByProvider(provider);
+        this.tunnelSlots?.delete(provider);
+      }
+      if (this._extraTunnelSyncToken !== token || this.generation !== gen) return;
+    }
+    for (const provider of wanted) {
+      if (this._extraTunnelSyncToken !== token || this.generation !== gen) return;
+      if (provider === this.activeProvider) continue;
+      const slot = this.tunnelSlots?.get(provider);
+      const childAlive =
+        slot?.child &&
+        slot.child.exitCode == null &&
+        slot.child.signalCode == null &&
+        Number(slot.child.pid) > 0;
+      if (slot?.status === "connected" && slot.origin && childAlive) continue;
+      await this.startExtraTunnel(provider, gen, port, secret);
+    }
+    if (this._extraTunnelSyncToken === token && this.generation === gen) {
+      this.phaseDetail = "";
+      this.emitState();
+    }
   }
 
   getAutoProviderOrder(tunActive = hasActiveTunInterface()) {
@@ -6043,13 +6347,15 @@ class RuntimeManager extends EventEmitter {
         const origin = await this.spawnTunnelByProvider(candidate, gen, port, {
           ...providerOptions,
           protocol,
+          preserveOthers: Boolean(providerOptions.preserveOthers),
           ...(registerTimeoutMs ? { registerTimeoutMs } : {}),
           onChild: (c) => {
             spawnedChild = c;
           },
         });
         if (this.generation !== gen) {
-          await this.killTunnelOnly();
+          if (providerOptions.preserveOthers) await this.killTunnelByProvider(candidate);
+          else await this.killTunnelOnly();
           return "";
         }
         this.publicOrigin = origin;
@@ -6065,7 +6371,8 @@ class RuntimeManager extends EventEmitter {
           ? this.verifyPublicEndpoint(gen, `${origin}/mcp`, secret, verifyOptions)
           : this.verifyPublicEndpoint(gen, `${origin}/mcp`, secret));
         if (this.generation !== gen) {
-          await this.killTunnelOnly();
+          if (providerOptions.preserveOthers) await this.killTunnelByProvider(candidate);
+          else await this.killTunnelOnly();
           return "";
         }
         if (candidate === "cloudflare_auth" && spawnedChild?._cfAuthTunnelInfo) {
@@ -6147,7 +6454,23 @@ class RuntimeManager extends EventEmitter {
     }
   }
 
-  async connectAndVerifyTunnel(provider, gen, port, secret) {
+  async connectAndVerifyTunnel(provider, gen, port, secret, options = {}) {
+    const preserveOthers = Boolean(options.preserveOthers);
+    const killForProvider = async (targetProvider) => {
+      if (preserveOthers && targetProvider) {
+        await this.killTunnelByProvider(targetProvider);
+        return;
+      }
+      if (preserveOthers) {
+        const except = normalizeExtraTunnelProviders(
+          this.settings.extraTunnelProviders,
+          this.activeProvider || ""
+        );
+        await this.killTunnelOnly({ exceptProviders: except });
+        return;
+      }
+      await this.killTunnelOnly();
+    };
     const handleConflictFallback = async (conflictErr) => {
       this.writeAppLog("warn", `Fixed tunnel lease conflict: ${conflictErr.message}`);
       await this.killTunnelOnly();
@@ -6189,7 +6512,9 @@ class RuntimeManager extends EventEmitter {
     if (provider !== "auto") {
       this.activeProvider = provider;
       try {
-        return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手");
+        return await this._connectSingleTunnelProvider(provider, gen, port, secret, "正在验证公网端到端握手", {
+          preserveOthers,
+        });
       } catch (err) {
         if (err?.isTunnelLeaseConflict && this.generation === gen) {
           return await handleConflictFallback(err);
@@ -6204,7 +6529,7 @@ class RuntimeManager extends EventEmitter {
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const candidate = candidates[idx];
       if (this.generation !== gen) {
-        await this.killTunnelOnly();
+        await killForProvider(candidate);
         return "";
       }
       const label = this.getProviderLabel(candidate);
@@ -6217,10 +6542,13 @@ class RuntimeManager extends EventEmitter {
           port,
           secret,
           `智能路由 · 验证 ${label}`,
-          candidate === "tailscale_funnel" ? { interactiveGuide: false, warmupTimeoutMs: 25000 } : {}
+          {
+            preserveOthers,
+            ...(candidate === "tailscale_funnel" ? { interactiveGuide: false, warmupTimeoutMs: 25000 } : {}),
+          }
         );
         if (this.generation !== gen) {
-          await this.killTunnelOnly();
+          await killForProvider(candidate);
           return "";
         }
         this.activeProvider = candidate;
@@ -6237,7 +6565,7 @@ class RuntimeManager extends EventEmitter {
           lastConflictErr = err;
         }
         this.writeAppLog("warn", `Smart route candidate ${candidate} failed: ${lastError}`);
-        await this.killTunnelOnly();
+        await killForProvider(candidate);
       }
     }
     if (lastConflictErr && this.generation === gen) {
@@ -6252,26 +6580,36 @@ class RuntimeManager extends EventEmitter {
   }
 
   async spawnTunnelByProvider(provider, gen, port, options = {}) {
-    await this.killTunnelOnly();
-    if (provider === "tunnl_gg") {
-      return await this.spawnTunnlGgTunnel(gen, port);
+    const preserveOthers = Boolean(options.preserveOthers);
+    if (preserveOthers) {
+      await this.killTunnelByProvider(provider);
+    } else {
+      await this.killTunnelOnly();
     }
-    if (provider === "cloudflare_auth") {
-      return await this.spawnCloudflareAuthTunnel(gen, port, options);
+    this._pendingTunnelProvider = provider;
+    try {
+      if (provider === "tunnl_gg") {
+        return await this.spawnTunnlGgTunnel(gen, port);
+      }
+      if (provider === "cloudflare_auth") {
+        return await this.spawnCloudflareAuthTunnel(gen, port, options);
+      }
+      if (provider === "tailscale_funnel") {
+        return await this.spawnTailscaleFunnelTunnel(gen, port, options);
+      }
+      if (provider === "frp_custom") {
+        return await this.spawnFrpCustomTunnel(gen, port);
+      }
+      if (provider === "localhost_run") {
+        return await this.spawnLocalhostRunTunnel(gen, port);
+      }
+      if (provider === "cloudflare" || provider === "cloudflare_quick") {
+        return await this.spawnQuickTunnelAndWaitOrigin(gen, port, options);
+      }
+      throw new Error(`暂未启用隧道提供方: ${provider}`);
+    } finally {
+      this._pendingTunnelProvider = null;
     }
-    if (provider === "tailscale_funnel") {
-      return await this.spawnTailscaleFunnelTunnel(gen, port, options);
-    }
-    if (provider === "frp_custom") {
-      return await this.spawnFrpCustomTunnel(gen, port);
-    }
-    if (provider === "localhost_run") {
-      return await this.spawnLocalhostRunTunnel(gen, port);
-    }
-    if (provider === "cloudflare" || provider === "cloudflare_quick") {
-      return await this.spawnQuickTunnelAndWaitOrigin(gen, port, options);
-    }
-    throw new Error(`暂未启用隧道提供方: ${provider}`);
   }
 
   async spawnFrpCustomTunnel(gen, port) {
@@ -7009,11 +7347,26 @@ class RuntimeManager extends EventEmitter {
       this.reconnectTimer = null;
       if (this.generation !== gen || !this.sessionPort) return;
       try {
-        await this.killTunnelOnly();
+        const deadProvider = this.activeProvider || provider;
+        const exceptExtras = normalizeExtraTunnelProviders(
+          this.settings.extraTunnelProviders,
+          deadProvider || ""
+        );
+        if (deadProvider) {
+          await this.killTunnelByProvider(deadProvider);
+        } else {
+          await this.killTunnelOnly({ exceptProviders: exceptExtras });
+        }
         if (this.generation !== gen || !this.sessionPort) return;
-        const origin = await this.connectAndVerifyTunnel(targetMode, gen, this.sessionPort, this.sessionSecret);
+        const origin = await this.connectAndVerifyTunnel(
+          targetMode,
+          gen,
+          this.sessionPort,
+          this.sessionSecret,
+          { preserveOthers: true }
+        );
         if (this.generation !== gen) {
-          await this.killTunnelOnly();
+          if (this.activeProvider) await this.killTunnelByProvider(this.activeProvider);
           return;
         }
         this.reconnectAttempt = 0;
@@ -7027,11 +7380,22 @@ class RuntimeManager extends EventEmitter {
         this.phase = "connected";
         this.phaseDetail = "";
         this.errorMessage = "";
+        if (this.activeProvider) {
+          this._setTunnelSlot(this.activeProvider, {
+            status: "connected",
+            origin,
+            connectedAt: this.connectedAt || new Date().toISOString(),
+            errorMessage: "",
+            child: this.tunnelChild,
+          });
+        }
+        await this.ensureExtraTunnels(gen, this.sessionPort, this.sessionSecret);
         this.startTunnelWatchdog(gen);
         this.writeAppLog("info", `Tunnel auto-reconnected on ${origin} (${this.activeProvider})`);
         this.emitState();
       } catch (err) {
-        await this.killTunnelOnly();
+        if (this.activeProvider) await this.killTunnelByProvider(this.activeProvider);
+        else await this.killTunnelOnly({ exceptProviders: normalizeExtraTunnelProviders(this.settings.extraTunnelProviders) });
         if (this.generation !== gen) return;
         this.scheduleTunnelReconnect(gen, targetMode, err.message || reason);
       }
@@ -8099,7 +8463,13 @@ class RuntimeManager extends EventEmitter {
           `[Watchdog] Tunnel confirmed dead after ${nextStrike}/${maxStrikes} consecutive checks (${policy.provider}, trigger=${trigger}, reason=${reason}); terminating stale child and reconnecting`
         );
         this.stopTunnelWatchdog();
-        await this.killTunnelOnly();
+        if (policy.provider) {
+          await this.killTunnelByProvider(policy.provider);
+        } else {
+          await this.killTunnelOnly({
+            exceptProviders: normalizeExtraTunnelProviders(this.settings.extraTunnelProviders),
+          });
+        }
         if (this.disposed || this.generation !== gen || this.phase === "idle" || this.phase === "disconnecting") {
           return { checked: true, ok: false, strike: nextStrike, maxStrikes, aborted: true, reason };
         }
@@ -9244,6 +9614,9 @@ class RuntimeManager extends EventEmitter {
 
 module.exports = {
   RuntimeManager,
+  PARALLEL_TUNNEL_PROVIDER_IDS,
+  MAX_EXTRA_TUNNEL_PROVIDERS,
+  normalizeExtraTunnelProviders,
   adoptDownloadedCloudflareCert,
   STICKY_PORT_MIN,
   STICKY_PORT_MAX,

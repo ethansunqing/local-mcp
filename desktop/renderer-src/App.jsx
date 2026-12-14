@@ -162,6 +162,13 @@ function toRemoteChatUrl(rawUrl) {
   return value.replace(/(\/\/[^/?#]+)\/ui(?=$|[?#])/i, "$1/remote/chat");
 }
 
+function statusLabelForTunnel(status, dCopy) {
+  if (status === "connected") return dCopy?.connect?.parallelReady || "已连接";
+  if (status === "connecting") return dCopy?.connect?.parallelConnecting || "连接中";
+  if (status === "error") return dCopy?.connect?.parallelError || "失败";
+  return dCopy?.connect?.parallelStopped || "未启动";
+}
+
 function formatDuration(isoStart) {
   if (!isoStart) return "00:00";
   const startMs = new Date(isoStart).getTime();
@@ -3857,6 +3864,151 @@ export default function App() {
                             </PopoverContent>
                           </Popover>
                         )}
+
+                        {!local && (
+                          <div
+                            data-parallel-tunnels="true"
+                            className="rounded-[3px] border border-border bg-muted/25 px-2.5 py-2"
+                          >
+                            <div className="mb-1.5 flex items-baseline justify-between gap-2">
+                              <span className="text-[13px] font-semibold text-foreground">
+                                {dCopy.connect.parallelMountLabel || "同时挂载"}
+                              </span>
+                              <span className="truncate font-mono text-[12px] text-muted-foreground">
+                                {dCopy.connect.parallelMountHint || ""}
+                              </span>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                              {FIXED_TUNNEL_PROVIDER_IDS.filter((id) => id !== curProvider).map((id) => {
+                                const meta =
+                                  tunnelProviders.find((p) => p.id === id) || {
+                                    id,
+                                    name: id,
+                                    short: "",
+                                  };
+                                const extras = Array.isArray(state.settings.extraTunnelProviders)
+                                  ? state.settings.extraTunnelProviders
+                                  : [];
+                                const enabled = extras.includes(id);
+                                const slot = (Array.isArray(state.tunnels) ? state.tunnels : []).find(
+                                  (t) => t.provider === id
+                                );
+                                const ready =
+                                  id === "cloudflare_auth"
+                                    ? Boolean(state.settings.cfAuthAuthorized)
+                                    : id === "frp_custom"
+                                    ? Boolean(state.settings.frpConfigured)
+                                    : id === "tailscale_funnel"
+                                    ? Boolean(tsStatus?.installed || state.settings.tailscaleEnabled)
+                                    : true;
+                                const statusText = !ready
+                                  ? dCopy.connect.parallelNeedConfig || "先完成通道配置"
+                                  : slot?.status === "connected"
+                                  ? dCopy.connect.parallelReady || "已连接"
+                                  : slot?.status === "connecting"
+                                  ? dCopy.connect.parallelConnecting || "连接中"
+                                  : slot?.status === "error"
+                                  ? dCopy.connect.parallelError || "失败"
+                                  : dCopy.connect.parallelStopped || "未启动";
+                                return (
+                                  <div
+                                    key={id}
+                                    data-parallel-row={id}
+                                    className="flex h-8 items-center gap-2 rounded-[2px] border border-border/70 bg-card/60 px-2"
+                                  >
+                                    <div className="min-w-0 flex-1 truncate text-[13px]">
+                                      <span className="font-medium text-foreground">{meta.name}</span>
+                                      <span className="ml-1.5 text-muted-foreground">{statusText}</span>
+                                    </div>
+                                    <Switch
+                                      size="sm"
+                                      checked={enabled}
+                                      disabled={
+                                        !ready ||
+                                        state.phase === "connecting" ||
+                                        state.phase === "disconnecting"
+                                      }
+                                      onCheckedChange={(checked) => {
+                                        const base = Array.isArray(state.settings.extraTunnelProviders)
+                                          ? state.settings.extraTunnelProviders.filter((x) => x !== curProvider)
+                                          : [];
+                                        const next = checked
+                                          ? Array.from(new Set([...base, id])).slice(0, 2)
+                                          : base.filter((x) => x !== id);
+                                        void updateSetting({ extraTunnelProviders: next });
+                                      }}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                        {!local &&
+                          state.phase === "connected" &&
+                          Array.isArray(state.tunnels) &&
+                          state.tunnels.length > 0 && (
+                            <div
+                              data-active-tunnels="true"
+                              className="rounded-[3px] border border-border bg-muted/20 px-2.5 py-2"
+                            >
+                              <div className="mb-1.5 text-[13px] font-semibold text-foreground">
+                                {dCopy.connect.parallelTunnelsHeading || "当前隧道"}
+                              </div>
+                              <div className="flex flex-col gap-1.5">
+                                {state.tunnels.map((t) => {
+                                  const meta =
+                                    tunnelProviders.find((p) => p.id === t.provider) || {
+                                      id: t.provider,
+                                      name: t.provider,
+                                    };
+                                  const badge =
+                                    t.role === "primary"
+                                      ? dCopy.connect.parallelPrimaryBadge || "主通道"
+                                      : dCopy.connect.parallelExtraBadge || "附加";
+                                  return (
+                                    <div
+                                      key={t.provider}
+                                      data-tunnel-slot={t.provider}
+                                      className="flex items-center gap-2 rounded-[2px] border border-border/70 bg-card/70 px-2 py-1.5"
+                                    >
+                                      <span
+                                        className={`size-2 shrink-0 rounded-full ${
+                                          t.status === "connected"
+                                            ? "bg-[#109488] dark:bg-[#5eead4]"
+                                            : t.status === "connecting"
+                                            ? "bg-[var(--hg-warn)]"
+                                            : t.status === "error"
+                                            ? "bg-destructive"
+                                            : "bg-muted-foreground/40"
+                                        }`}
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-baseline gap-1.5 truncate text-[13px]">
+                                          <span className="font-semibold text-foreground">{meta.name}</span>
+                                          <span className="font-mono text-[12px] text-muted-foreground">
+                                            [{badge}]
+                                          </span>
+                                        </div>
+                                        <div
+                                          className="truncate font-mono text-[12px] text-muted-foreground"
+                                          title={t.origin || t.errorMessage || ""}
+                                        >
+                                          {t.origin || t.errorMessage || statusLabelForTunnel(t.status, dCopy)}
+                                        </div>
+                                      </div>
+                                      {t.status === "connected" && t.connectedAt ? (
+                                        <span className="shrink-0 font-mono text-[12px] tabular-nums text-muted-foreground">
+                                          {formatDuration(t.connectedAt)}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
                         {!local &&
                         !["connecting", "connected", "disconnecting"].includes(state.phase) &&
                         curProvider === "cloudflare_auth" ? (
